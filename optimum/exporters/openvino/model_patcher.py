@@ -18,14 +18,28 @@ import logging
 import logging as log
 import math
 import types
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, Union
 
 import torch
 import torch.nn.functional as F
-from transformers.cache_utils import DynamicCache, EncoderDecoderCache
+from torch import nn
+from transformers.cache_utils import Cache, DynamicCache, EncoderDecoderCache
+from transformers.configuration_utils import PretrainedConfig
+from transformers.generation import GenerationMixin
 from transformers.modeling_outputs import BaseModelOutput, BaseModelOutputWithPast, BaseModelOutputWithPooling
+from transformers.modeling_utils import PreTrainedModel
 from transformers.models.phi3.modeling_phi3 import apply_rotary_pos_emb, repeat_kv
+from transformers.models.qwen3.modeling_qwen3 import (
+    Qwen3Config,
+    Qwen3MLP,
+    Qwen3PreTrainedModel,
+    Qwen3RMSNorm,
+    Qwen3RotaryEmbedding,
+)
 from transformers.models.speecht5.modeling_speecht5 import SpeechT5EncoderWithSpeechPrenet
+from transformers.processing_utils import Unpack
+from transformers.utils import ModelOutput
 
 from optimum.exporters.onnx.base import OnnxConfig
 from optimum.exporters.onnx.model_patcher import (
@@ -38,9 +52,21 @@ from optimum.exporters.onnx.model_patcher import (
 from optimum.intel.utils.import_utils import is_diffusers_version, is_torch_version, is_transformers_version
 
 
+if is_transformers_version(">=", "4.51"):
+    try:
+        from transformers.models.qwen3.modeling_qwen3 import ALL_ATTENTION_FUNCTIONS, eager_attention_forward
+    except ImportError:
+        ALL_ATTENTION_FUNCTIONS = None
+        eager_attention_forward = None
+else:
+    ALL_ATTENTION_FUNCTIONS = None
+    eager_attention_forward = None
+
 if is_transformers_version(">=", "4.53"):
     from transformers.masking_utils import ALL_MASK_ATTENTION_FUNCTIONS, eager_mask, sdpa_mask
     from transformers.models.qwen3_moe.modeling_qwen3_moe import Qwen3MoeSparseMoeBlock
+if is_transformers_version(">=", "4.54"):
+    from transformers.masking_utils import create_causal_mask
 if is_transformers_version(">=", "4.56"):
     import transformers.masking_utils
 
@@ -50,6 +76,11 @@ if TYPE_CHECKING:
     from transformers.modeling_utils import PreTrainedModel
 
     from optimum.exporters.onnx.config import OnnxConfig
+
+if is_transformers_version(">=", "4.54"):
+    from transformers.utils import TransformersKwargs
+else:
+    TransformersKwargs = object
 
 logger = logging.getLogger(__name__)
 
@@ -7409,3 +7440,400 @@ class GraniteMoeHybridModelPatcher(ModelPatcher):
             else:
                 continue
             mamba_layer.forward = mamba_layer._orig_forward
+
+
+# DFlash speculative decoding support
+# Adapted from the modeling file provided
+def rotate_half(x):
+    """Rotates half the hidden dims of the input."""
+    x1 = x[..., : x.shape[-1] // 2]
+    x2 = x[..., x.shape[-1] // 2 :]
+    return torch.cat((-x2, x1), dim=-1)
+
+
+def apply_rotary_pos_emb_dflash(q, k, cos, sin, position_ids=None, unsqueeze_dim=1):
+    """Apply rotary position embedding for DFlash model."""
+    cos = cos.unsqueeze(unsqueeze_dim)
+    sin = sin.unsqueeze(unsqueeze_dim)
+    q_len = q.size(-2)
+    q_embed = (q * cos[..., -q_len:, :]) + (rotate_half(q) * sin[..., -q_len:, :])
+    k_embed = (k * cos) + (rotate_half(k) * sin)
+    return q_embed, k_embed
+
+
+# Adapted from the DFlash modeling file
+class Qwen3DFlashAttention(nn.Module):
+    """Multi-headed attention from 'Attention Is All You Need' paper adapted for DFlash."""
+
+    def __init__(self, config: Qwen3Config, layer_idx: int):
+        super().__init__()
+        self.config = config
+        self.layer_idx = layer_idx
+        self.head_dim = getattr(config, "head_dim", config.hidden_size // config.num_attention_heads)
+        self.num_key_value_groups = config.num_attention_heads // config.num_key_value_heads
+        self.scaling = self.head_dim**-0.5
+        self.attention_dropout = config.attention_dropout
+        self.is_causal = False
+        self.q_proj = nn.Linear(
+            config.hidden_size, config.num_attention_heads * self.head_dim, bias=config.attention_bias
+        )
+        self.k_proj = nn.Linear(
+            config.hidden_size, config.num_key_value_heads * self.head_dim, bias=config.attention_bias
+        )
+        self.v_proj = nn.Linear(
+            config.hidden_size, config.num_key_value_heads * self.head_dim, bias=config.attention_bias
+        )
+        self.o_proj = nn.Linear(
+            config.num_attention_heads * self.head_dim, config.hidden_size, bias=config.attention_bias
+        )
+        self.q_norm = Qwen3RMSNorm(self.head_dim, eps=config.rms_norm_eps)
+        self.k_norm = Qwen3RMSNorm(self.head_dim, eps=config.rms_norm_eps)
+        self.sliding_window = config.sliding_window if config.layer_types[layer_idx] == "sliding_attention" else None
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        target_hidden: torch.Tensor,
+        position_embeddings: tuple[torch.Tensor, torch.Tensor],
+        attention_mask: Optional[torch.Tensor],
+        past_key_values: Optional[Cache] = None,
+        cache_position: Optional[torch.LongTensor] = None,
+        **kwargs: Unpack[TransformersKwargs] if is_transformers_version(">=", "4.54") else dict,
+    ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
+        bsz, q_len = hidden_states.shape[:-1]
+        ctx_len = target_hidden.shape[1]
+
+        # Query projection
+        q = self.q_proj(hidden_states)
+        q = q.view(bsz, q_len, self.config.num_attention_heads, self.head_dim)
+        q = self.q_norm(q).transpose(1, 2)
+
+        # Key projection - reshape before concatenating to avoid dynamic view issues
+        k_ctx = self.k_proj(target_hidden)  # [bsz, ctx_len, num_kv_heads * head_dim]
+        k_ctx = k_ctx.view(bsz, ctx_len, self.config.num_key_value_heads, self.head_dim)
+
+        k_noise = self.k_proj(hidden_states)  # [bsz, q_len, num_kv_heads * head_dim]
+        k_noise = k_noise.view(bsz, q_len, self.config.num_key_value_heads, self.head_dim)
+
+        # Concatenate along sequence dimension
+        k = torch.cat([k_ctx, k_noise], dim=1)  # [bsz, ctx_len + q_len, num_kv_heads, head_dim]
+        k = self.k_norm(k).transpose(1, 2)  # [bsz, num_kv_heads, ctx_len + q_len, head_dim]
+
+        # Value projection - same approach
+        v_ctx = self.v_proj(target_hidden)  # [bsz, ctx_len, num_kv_heads * head_dim]
+        v_ctx = v_ctx.view(bsz, ctx_len, self.config.num_key_value_heads, self.head_dim)
+
+        v_noise = self.v_proj(hidden_states)  # [bsz, q_len, num_kv_heads * head_dim]
+        v_noise = v_noise.view(bsz, q_len, self.config.num_key_value_heads, self.head_dim)
+
+        v = torch.cat([v_ctx, v_noise], dim=1)  # [bsz, ctx_len + q_len, num_kv_heads, head_dim]
+        v = v.transpose(1, 2)  # [bsz, num_kv_heads, ctx_len + q_len, head_dim]
+
+        # CRITICAL: The position_embeddings passed from the model might have wrong length
+        # We need to check and regenerate if needed
+        cos, sin = position_embeddings
+        total_len = ctx_len + q_len
+
+        # Check if position embeddings have the correct length
+        if cos.shape[-2] != total_len:
+            # Need to regenerate position embeddings with correct length
+            # Create extended hidden states for rope calculation
+            extended_hidden_for_rope = torch.cat([target_hidden, hidden_states], dim=1)  # [bsz, total_len, hidden_size]
+
+            # Generate position_ids for the full sequence
+            if cache_position is not None and cache_position.numel() > 0:
+                start_pos = cache_position[0].item()
+            else:
+                start_pos = 0
+
+            position_ids_for_attn = torch.arange(
+                start_pos, start_pos + total_len,
+                device=hidden_states.device, dtype=torch.long
+            ).unsqueeze(0).expand(bsz, -1)
+
+            # Access rotary_emb from parent model (stored during init)
+            if hasattr(self, 'rotary_emb'):
+                cos, sin = self.rotary_emb(extended_hidden_for_rope, position_ids_for_attn)
+
+        q, k = apply_rotary_pos_emb_dflash(q, k, cos, sin)
+        if past_key_values is not None:
+            cache_kwargs = {"sin": sin, "cos": cos, "cache_position": cache_position}
+            k, v = past_key_values.update(k, v, self.layer_idx, cache_kwargs)
+
+        # Select attention function: SDPA or eager fallback
+        # For DFlash, the attention implementation is chosen based on config._attn_implementation
+        if ALL_ATTENTION_FUNCTIONS is not None and self.config._attn_implementation in ALL_ATTENTION_FUNCTIONS:
+            attn_fn = ALL_ATTENTION_FUNCTIONS[self.config._attn_implementation]
+        elif eager_attention_forward is not None:
+            attn_fn = eager_attention_forward
+        else:
+            # Manual eager attention fallback if imports failed
+            attn_weights = torch.matmul(q, k.transpose(2, 3)) * self.scaling
+            if attention_mask is not None:
+                attn_weights = attn_weights + attention_mask
+            attn_weights = torch.nn.functional.softmax(attn_weights, dim=-1, dtype=torch.float32).to(q.dtype)
+            if not self.training and self.attention_dropout > 0.0:
+                attn_weights = torch.nn.functional.dropout(attn_weights, p=self.attention_dropout)
+            attn_output = torch.matmul(attn_weights, v)
+            attn_output = attn_output.transpose(1, 2).contiguous()
+            attn_output = attn_output.reshape(bsz, q_len, -1)
+            attn_output = self.o_proj(attn_output)
+            return attn_output, attn_weights
+
+        # Call the attention function
+        attn_output, attn_weights = attn_fn(
+            self,
+            q,
+            k,
+            v,
+            attention_mask,
+            dropout=0.0 if not self.training else self.attention_dropout,
+            scaling=self.scaling,
+            sliding_window=self.sliding_window,
+            **kwargs,
+        )
+
+        attn_output = attn_output.reshape(bsz, q_len, -1)
+        attn_output = self.o_proj(attn_output)
+        return attn_output, attn_weights
+
+
+class Qwen3DFlashDecoderLayer(nn.Module):
+    def __init__(self, config: Qwen3Config, layer_idx: int):
+        super().__init__()
+        self.hidden_size = config.hidden_size
+        self.self_attn = Qwen3DFlashAttention(config=config, layer_idx=layer_idx)
+        self.mlp = Qwen3MLP(config)
+        self.input_layernorm = Qwen3RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        self.post_attention_layernorm = Qwen3RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+
+    def forward(
+        self,
+        target_hidden: Optional[torch.Tensor] = None,
+        hidden_states: Optional[torch.Tensor] = None,
+        attention_mask: Optional[torch.Tensor] = None,
+        position_ids: Optional[torch.LongTensor] = None,
+        past_key_value: Optional[Cache] = None,
+        output_attentions: Optional[bool] = False,
+        use_cache: Optional[bool] = False,
+        cache_position: Optional[torch.LongTensor] = None,
+        position_embeddings: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+        **kwargs: Unpack[TransformersKwargs] if is_transformers_version(">=", "4.54") else dict,
+    ) -> Tuple[torch.FloatTensor, Optional[Tuple[torch.FloatTensor, torch.FloatTensor]]]:
+        residual = hidden_states
+        hidden_states = self.input_layernorm(hidden_states)
+        hidden_states = self.self_attn(
+            hidden_states=hidden_states,
+            target_hidden=target_hidden,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            past_key_values=past_key_value,
+            output_attentions=output_attentions,
+            use_cache=use_cache,
+            cache_position=cache_position,
+            position_embeddings=position_embeddings,
+            **kwargs,
+        )[0]
+        hidden_states = residual + hidden_states
+        residual = hidden_states
+        hidden_states = self.post_attention_layernorm(hidden_states)
+        hidden_states = self.mlp(hidden_states)
+        hidden_states = residual + hidden_states
+        return hidden_states
+
+
+def build_target_layer_ids(num_target_layers: int, num_draft_layers: int):
+    if num_draft_layers == 1:
+        return [(num_target_layers // 2)]
+    start = 1
+    end = num_target_layers - 3
+    span = end - start
+    target_layer_ids = [int(round(start + (i * span) / (num_draft_layers - 1))) for i in range(num_draft_layers)]
+    return target_layer_ids
+
+
+class DFlashDraftModel(Qwen3PreTrainedModel):
+    """
+    DFlash draft model built on a Qwen3 backbone for speculative decoding.
+
+    This model extends the standard Qwen3 architecture to support DFlash's
+    draft model workflow, where the model operates on hidden states produced
+    by a main (target) model in addition to token embeddings.
+    """
+
+    config_class = Qwen3Config
+    _no_split_modules = ["Qwen3DFlashDecoderLayer"]
+
+    def __init__(self, config) -> None:
+        super().__init__(config)
+        self.config = config
+        self.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size)
+        self.layers = nn.ModuleList(
+            [Qwen3DFlashDecoderLayer(config, layer_idx) for layer_idx in range(config.num_hidden_layers)]
+        )
+        self.target_layer_ids = build_target_layer_ids(config.num_target_layers, config.num_hidden_layers)
+        self.norm = Qwen3RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        self.rotary_emb = Qwen3RotaryEmbedding(config)
+        self.fc = nn.Linear(len(self.target_layer_ids) * config.hidden_size, config.hidden_size, bias=False)
+        self.hidden_norm = Qwen3RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        torch.nn.init.normal_(self.embed_tokens.weight, mean=0.0, std=0.02)
+        self.post_init()
+
+    def forward(
+        self,
+        input_ids: Optional[torch.LongTensor] = None,
+        hidden_states: Optional[torch.FloatTensor] = None,
+        position_ids: Optional[torch.LongTensor] = None,
+        attention_mask: Optional[torch.Tensor] = None,
+        past_key_values: Optional[Cache] = None,
+        use_cache: Optional[bool] = None,
+        cache_position: Optional[torch.LongTensor] = None,
+        **kwargs: Unpack[TransformersKwargs] if is_transformers_version(">=", "4.54") else dict,
+    ) -> BaseModelOutputWithPast:
+        if input_ids is not None:
+            inputs_embeds = self.embed_tokens(input_ids)
+        else:
+            raise ValueError("input_ids must be provided")
+
+        if hidden_states is None:
+            raise ValueError("hidden_states (target_hidden) must be provided for DFlash model")
+
+        # Project concatenated target hidden states
+        target_hidden = self.hidden_norm(self.fc(hidden_states))
+
+        if use_cache and past_key_values is None:
+            past_key_values = DynamicCache()
+
+        hidden_states = inputs_embeds
+
+        # For DFlash attention, we need position embeddings for both target_hidden and hidden_states
+        # The total sequence length is ctx_len + q_len
+        ctx_len = target_hidden.shape[1]
+        q_len = hidden_states.shape[1]
+        total_len = ctx_len + q_len
+
+        # IMPORTANT: For DFlash, cache_position must cover the full K/V length (ctx_len + q_len)
+        # because K/V includes both target_hidden and hidden_states
+        if cache_position is None:
+            past_seen_tokens = past_key_values.get_seq_length() if past_key_values is not None else 0
+            # Cache position covers both target_hidden and hidden_states
+            cache_position = torch.arange(
+                past_seen_tokens, past_seen_tokens + total_len, device=inputs_embeds.device
+            )
+
+        # Create causal mask for DFlash
+        # DFlash attention needs mask of shape [batch, 1, q_len, ctx_len + q_len]
+        # The query attends to all target_hidden positions and current positions
+        if is_transformers_version(">=", "4.54"):
+            # Create a dummy input with total length for mask generation
+            dummy_for_mask = torch.zeros(
+                (inputs_embeds.shape[0], total_len, inputs_embeds.shape[2]),
+                dtype=inputs_embeds.dtype,
+                device=inputs_embeds.device
+            )
+            # Extend cache_position and position_ids for the full sequence
+            extended_cache_position = torch.arange(
+                cache_position[0].item() if cache_position.numel() > 0 else 0,
+                cache_position[0].item() + total_len if cache_position.numel() > 0 else total_len,
+                device=cache_position.device
+            )
+            extended_position_ids = extended_cache_position.unsqueeze(0)
+
+            causal_mask = create_causal_mask(
+                config=self.config,
+                input_embeds=dummy_for_mask,
+                attention_mask=attention_mask if attention_mask is None or attention_mask.shape[-1] >= total_len else None,
+                cache_position=extended_cache_position,
+                past_key_values=past_key_values,
+                position_ids=extended_position_ids,
+            )
+            # Keep only the last q_len rows (for query)
+            if causal_mask is not None:
+                causal_mask = causal_mask[:, :, -q_len:, :]
+        else:
+            causal_mask = attention_mask
+        print(f"Position IDs shape: {position_ids.shape}, Cache Position shape: {cache_position.shape}, Causal Mask shape: {causal_mask.shape if causal_mask is not None else None}")
+        position_embeddings = self.rotary_emb(hidden_states, position_ids)
+
+        for layer in self.layers:
+            hidden_states = layer(
+                hidden_states=hidden_states,
+                target_hidden=target_hidden,
+                attention_mask=None,  # DFlash doesn't use causal masking - query attends to all positions
+                position_ids=position_ids,
+                past_key_value=past_key_values,
+                use_cache=use_cache,
+                cache_position=cache_position,
+                position_embeddings=position_embeddings,
+                **kwargs,
+            )
+        hidden_states = self.norm(hidden_states)
+        return BaseModelOutputWithPast(
+            last_hidden_state=hidden_states,
+            past_key_values=past_key_values,
+        )
+
+
+@dataclass
+class DFlashOutput(ModelOutput):
+    """
+    Output container for the DFlash draft model.
+    """
+
+    logits: Optional[torch.FloatTensor] = None
+    past_key_values: Optional[Cache] = None
+    hidden_states: Optional[tuple[torch.FloatTensor, ...]] = None
+
+
+class DFlashForCausalLM(Qwen3PreTrainedModel, GenerationMixin):
+    """
+    DFlash model for causal language modeling with speculative decoding support.
+    """
+
+    _tied_weights_keys = ["lm_head.weight"]
+
+    def __init__(self, config):
+        super().__init__(config)
+        self.model = DFlashDraftModel(config)
+        self.vocab_size = config.vocab_size
+        self.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
+        torch.nn.init.normal_(self.lm_head.weight, mean=0.0, std=0.02)
+        self.post_init()
+
+    def forward(
+        self,
+        input_ids: Optional[torch.LongTensor] = None,
+        hidden_states: Optional[torch.FloatTensor] = None,
+        attention_mask: Optional[torch.Tensor] = None,
+        position_ids: Optional[torch.LongTensor] = None,
+        past_key_values: Optional[Cache] = None,
+        use_cache: Optional[bool] = None,
+        cache_position: Optional[torch.LongTensor] = None,
+        logits_to_keep: Union[int, torch.Tensor] = 0,
+        **kwargs: Unpack[TransformersKwargs] if is_transformers_version(">=", "4.54") else dict,
+    ) -> DFlashOutput:
+        # decoder outputs
+        outputs: BaseModelOutputWithPast = self.model(
+            input_ids=input_ids,
+            hidden_states=hidden_states,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            past_key_values=past_key_values,
+            use_cache=use_cache,
+            cache_position=cache_position,
+            **kwargs,
+        )
+
+        hidden_states = outputs.last_hidden_state
+        logits = self.lm_head(hidden_states)
+
+        return DFlashOutput(
+            logits=logits,
+            past_key_values=outputs.past_key_values,
+            hidden_states=(hidden_states,),
+        )
+
+
+# Aliases for backward compatibility
+Qwen3DFlashDraftModel = DFlashDraftModel
+Qwen3DFlashForCausalLM = DFlashForCausalLM

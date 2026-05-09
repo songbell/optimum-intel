@@ -295,6 +295,32 @@ class Qwen3OpenVINOConfig(TextDecoderWithPositionIdsOnnxConfig):
     NORMALIZED_CONFIG_CLASS = NormalizedTextConfig
     _MODEL_PATCHER = OVDecoderModelPatcher
 
+    def __init__(
+        self,
+        config: PretrainedConfig,
+        task: str = "feature-extraction",
+        int_dtype: str = "int64",
+        float_dtype: str = "fp32",
+        use_past: bool = False,
+        use_past_in_inputs: bool = False,
+        preprocessors: list[Any] | None = None,
+    ):
+        super().__init__(
+            config=config,
+            task=task,
+            int_dtype=int_dtype,
+            float_dtype=float_dtype,
+            use_past=use_past,
+            use_past_in_inputs=use_past_in_inputs,
+            preprocessors=preprocessors,
+        )
+        # Check if this is a DFlash model
+        archs = getattr(config, "architectures", None)
+        self.dflash = False
+        if isinstance(archs, list) and len(archs) > 0 and "dflash" in archs[0].lower():
+            self.DUMMY_INPUT_GENERATOR_CLASSES = self.DUMMY_INPUT_GENERATOR_CLASSES + (DFlashDummyGenerator,)
+            self.dflash = True
+
     @property
     def inputs(self) -> Dict[str, Dict[int, str]]:
         if self.task in ["feature-extraction"]:
@@ -304,7 +330,49 @@ class Qwen3OpenVINOConfig(TextDecoderWithPositionIdsOnnxConfig):
             }
         else:
             common_inputs = super().inputs
+
+        # DFlash model has additional requirements:
+        # 1. hidden_states: concatenated features from multiple target layers (ctx_len)
+        # 2. position_ids: must cover the full K/V sequence (ctx_len + q_len = total_length)
+        if self.dflash:
+            # hidden_states shape: [batch_size, ctx_len, hidden_size * 5]
+            # Using a separate dimension name for clarity
+            common_inputs["hidden_states"] = {0: "batch_size", 1: "context_length"}
+
+            # For DFlash, position_ids must cover both context and query tokens
+            # Standard models: position_ids.shape[1] == input_ids.shape[1] (sequence_length)
+            # DFlash: position_ids.shape[1] == context_length + sequence_length (total_length)
+            if "position_ids" in common_inputs:
+                common_inputs["position_ids"] = {0: "batch_size", 1: "total_length"}
+
         return common_inputs
+
+    def generate_dummy_inputs(self, framework: str = "pt", **kwargs):
+        """Generate dummy inputs for model export, with special handling for DFlash."""
+        # Call parent to generate standard inputs
+        dummy_inputs = super().generate_dummy_inputs(framework=framework, **kwargs)
+
+        # For DFlash, we need to regenerate position_ids with the correct length
+        if self.dflash and "position_ids" in dummy_inputs and "hidden_states" in dummy_inputs:
+            # Get the shapes
+            input_ids = dummy_inputs.get("input_ids")
+            hidden_states = dummy_inputs.get("hidden_states")
+
+            if input_ids is not None and hidden_states is not None:
+                batch_size = input_ids.shape[0]
+                q_len = input_ids.shape[1]  # sequence_length
+                ctx_len = hidden_states.shape[1]  # context_length
+                total_len = ctx_len + q_len
+
+                # Regenerate position_ids with total_length
+                if framework == "pt":
+                    import torch
+                    dummy_inputs["position_ids"] = torch.arange(total_len, dtype=torch.long).unsqueeze(0).expand(batch_size, -1)
+                else:
+                    import numpy as np
+                    dummy_inputs["position_ids"] = np.tile(np.arange(total_len, dtype=np.int64), (batch_size, 1))
+
+        return dummy_inputs
 
 
 @register_in_tasks_manager(
@@ -314,6 +382,51 @@ class Qwen3OpenVINOConfig(TextDecoderWithPositionIdsOnnxConfig):
 )
 class Qwen3MoEOpenVINOConfig(Qwen3OpenVINOConfig):
     _MODEL_PATCHER = Qwen3MoeModelPatcher
+
+
+class DFlashDummyGenerator(DummyInputGenerator):
+    """
+    Dummy input generator for DFlash speculative decoding.
+
+    This generator produces synthetic `hidden_states` tensors that mimic the
+    intermediate hidden-state outputs of a *main (target) model*, which are
+    required by the DFlash draft model during speculative decoding.
+
+    It also handles position_ids generation to ensure the correct total_length dimension.
+    """
+
+    SUPPORTED_INPUT_NAMES = ("hidden_states", "position_ids")
+
+    def __init__(
+        self,
+        task: str,
+        normalized_config: NormalizedTextConfig,
+        batch_size: int = DEFAULT_DUMMY_SHAPES["batch_size"],
+        sequence_length: int = DEFAULT_DUMMY_SHAPES["sequence_length"],
+        **kwargs,
+    ):
+        self.batch_size = batch_size
+        self.sequence_length = sequence_length  # This is q_len (input tokens)
+        self.hidden_size = normalized_config.hidden_size
+        # For DFlash, we need to know the context length (target_hidden length)
+        # Assume it's roughly 2x the sequence_length for dummy generation
+        self.context_length = sequence_length * 2
+
+    def generate(self, input_name: str, framework: str = "pt", int_dtype: str = "int64", float_dtype: str = "fp32"):
+        if input_name == "hidden_states":
+            # hidden_states is provided as a concatenation of five hidden-layer outputs from the main model
+            # Shape: [batch_size, context_length, hidden_size * 5]
+            shape = (
+                self.batch_size,
+                self.context_length,
+                self.hidden_size * 5,
+            )
+            return self.random_float_tensor(shape, framework=framework, dtype=float_dtype)
+        elif input_name == "position_ids":
+            # position_ids must cover the full K/V sequence: context_length + sequence_length
+            total_length = self.context_length + self.sequence_length
+            shape = (self.batch_size, total_length)
+            return self.random_int_tensor(shape, max_value=total_length, framework=framework, dtype=int_dtype)
 
 
 @register_in_tasks_manager("minicpm", *["text-generation", "text-generation-with-past"], library_name="transformers")
@@ -558,6 +671,42 @@ class GemmaOpenVINOConfig(GemmaOnnxConfig):
         return inputs
 
 
+class DFlashTargetHiddenGenerator(DummyInputGenerator):
+    """
+    Dummy input generator for DFlash target_hidden input.
+
+    Generates synthetic target_hidden tensors that mimic the concatenated
+    hidden states from multiple layers of the target model, as required
+    by the DFlash draft model for speculative decoding.
+    """
+
+    SUPPORTED_INPUT_NAMES = ("target_hidden",)
+
+    def __init__(
+        self,
+        task: str,
+        normalized_config: NormalizedTextConfig,
+        batch_size: int = DEFAULT_DUMMY_SHAPES["batch_size"],
+        sequence_length: int = DEFAULT_DUMMY_SHAPES["sequence_length"],
+        **kwargs,
+    ):
+        self.batch_size = batch_size
+        self.sequence_length = sequence_length
+        self.hidden_size = normalized_config.hidden_size
+
+
+    def generate(self, input_name: str, framework: str = "pt", int_dtype: str = "int64", float_dtype: str = "fp32"):
+        """Generate dummy target_hidden tensor.
+        Shape: (batch, seq_len, num_target_layers * hidden_size)
+        """
+        shape = (
+            self.batch_size,
+            self.sequence_length,
+            self.hidden_size * 5,  # DFlash uses a concatenation of 5 hidden layers from the target model
+        )
+        return self.random_float_tensor(shape, framework=framework, dtype=float_dtype)
+
+
 @register_in_tasks_manager(
     "llama",
     *[
@@ -571,6 +720,41 @@ class GemmaOpenVINOConfig(GemmaOnnxConfig):
 )
 class LlamaOpenVINOConfig(LlamaOnnxConfig):
     _MODEL_PATCHER = OVDecoderModelPatcher
+
+    def __init__(
+        self,
+        config: PretrainedConfig,
+        task: str = "feature-extraction",
+        int_dtype: str = "int64",
+        float_dtype: str = "fp32",
+        use_past: bool = False,
+        use_past_in_inputs: bool = False,
+        preprocessors: Optional[List[Any]] = None,
+    ):
+        super().__init__(
+            config=config,
+            task=task,
+            int_dtype=int_dtype,
+            float_dtype=float_dtype,
+            use_past=use_past,
+            use_past_in_inputs=use_past_in_inputs,
+            preprocessors=preprocessors,
+        )
+        # Check if this is a DFlash draft model
+        archs = getattr(config, "architectures", None)
+        self.is_dflash = False
+        if isinstance(archs, list) and len(archs) > 0 and "DFlashDraftModel" in archs[0]:
+            self.DUMMY_INPUT_GENERATOR_CLASSES += (DFlashTargetHiddenGenerator,)
+            self.MIN_TRANSFORMERS_VERSION = "4.54.0"
+            self.is_dflash = True
+
+    @property
+    def inputs(self) -> Dict[str, Dict[int, str]]:
+        common_inputs = super().inputs
+        # DFlash model has additional target_hidden input
+        if self.is_dflash:
+            common_inputs["target_hidden"] = {0: "batch_size", 1: "sequence_length", 2: "hidden_size"}
+        return common_inputs
 
 
 @register_in_tasks_manager(

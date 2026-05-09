@@ -13,8 +13,10 @@
 #  limitations under the License.
 
 import gc
+import importlib.util
 import logging
 import operator
+import os
 import shutil
 import warnings
 from functools import reduce
@@ -136,6 +138,22 @@ def infer_task(
                     f" if needed, please pass `--task {task}-with-past` to export using the past key values."
                 )
     return task
+
+
+def update_config_for_dflash(config):
+    """Update config to load DFlash models."""
+    moduler_name = "optimum.exporters.openvino.model_patcher"
+    spec = importlib.util.find_spec(moduler_name)
+    if spec and spec.origin:
+        moduler_path = os.path.dirname(spec.origin)
+        config.auto_map = {
+            "AutoModel": moduler_path + "--model_patcher.DFlashDraftModel",
+            "AutoModelForCausalLM": moduler_path + "--model_patcher.DFlashForCausalLM",
+        }
+    config.tie_word_embeddings = False
+    # DFlash uses SDPA for attention computation
+    config._attn_implementation = "sdpa"
+    return config
 
 
 def infer_library_name(
@@ -313,6 +331,11 @@ def main_export(
         )
         quantization_config = getattr(config, "quantization_config", None)
         quant_method = quantization_config.get("quant_method", None) if quantization_config else None
+
+        # update config to load DFlash models
+        archs = getattr(config, "architectures", None)
+        if isinstance(archs, list) and len(archs) > 0 and archs[0] == "DFlashDraftModel":
+            loading_kwargs["config"] = update_config_for_dflash(config)
 
         # mxfp4 quantized model will be dequantized to bf16
         if quant_method == "mxfp4" and is_transformers_version(">=", "4.55"):
