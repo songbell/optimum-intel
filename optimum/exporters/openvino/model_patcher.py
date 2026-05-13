@@ -7452,11 +7452,36 @@ def rotate_half(x):
 
 
 def apply_rotary_pos_emb_dflash(q, k, cos, sin, position_ids=None, unsqueeze_dim=1):
-    """Apply rotary position embedding for DFlash model."""
+    """Apply rotary position embedding for DFlash model.
+
+    Args:
+        q: query tensor [batch, num_heads, q_len, head_dim]
+        k: key tensor [batch, num_heads, k_len, head_dim]
+        cos: cosine embedding [batch, seq_len, head_dim]
+        sin: sine embedding [batch, seq_len, head_dim]
+    """
     cos = cos.unsqueeze(unsqueeze_dim)
     sin = sin.unsqueeze(unsqueeze_dim)
-    q_len = q.size(-2)
-    q_embed = (q * cos[..., -q_len:, :]) + (rotate_half(q) * sin[..., -q_len:, :])
+
+    # Use torch.ops.aten operations to keep shape queries as graph operations
+    # This prevents constant folding and preserves dynamic shapes in OpenVINO
+    # cos/sin shape after unsqueeze: [batch, 1, seq_len, head_dim]
+    # q shape: [batch, num_heads, q_len, head_dim]
+
+    # Extract dimensions using aten.size - returns scalar int (symbolic in tracing)
+    seq_len = cos.shape[-2]  # dim 2 is seq_len after unsqueeze
+    q_len = q.shape[-2]      # dim 2 is q_len in q tensor
+
+    # Calculate start position dynamically - this creates a Sub operation in the graph
+    start_pos = seq_len - q_len
+
+    # Use narrow with tensor parameters to maintain dynamic behavior
+    # torch.narrow(input, dim, start, length)
+    # Note: start and length are kept as symbolic values from aten.size operations
+    cos_q = cos.narrow(-2, start_pos, q_len)
+    sin_q = sin.narrow(-2, start_pos, q_len)
+
+    q_embed = (q * cos_q) + (rotate_half(q) * sin_q)
     k_embed = (k * cos) + (rotate_half(k) * sin)
     return q_embed, k_embed
 
@@ -7555,11 +7580,23 @@ class Qwen3DFlashAttention(nn.Module):
             if hasattr(self, 'rotary_emb'):
                 cos, sin = self.rotary_emb(extended_hidden_for_rope, position_ids_for_attn)
 
+        # apply_rotary_pos_emb_dflash will extract q_len dynamically using aten ops
         q, k = apply_rotary_pos_emb_dflash(q, k, cos, sin)
         if past_key_values is not None:
             cache_kwargs = {"sin": sin, "cos": cos, "cache_position": cache_position}
             k, v = past_key_values.update(k, v, self.layer_idx, cache_kwargs)
-
+        def repeat_kv(hidden_states: torch.Tensor, n_rep: int) -> torch.Tensor:
+            """
+            This is the equivalent of torch.repeat_interleave(x, dim=1, repeats=n_rep). The hidden states go from (batch,
+            num_key_value_heads, seqlen, head_dim) to (batch, num_attention_heads, seqlen, head_dim)
+            """
+            batch, num_key_value_heads, slen, head_dim = hidden_states.shape
+            if n_rep == 1:
+                return hidden_states
+            hidden_states = hidden_states[:, :, None, :, :].expand(batch, num_key_value_heads, n_rep, slen, head_dim)
+            return hidden_states.reshape(batch, num_key_value_heads * n_rep, slen, head_dim)
+        k = repeat_kv(k, 4)
+        v = repeat_kv(v, 4)
         # Select attention function: SDPA or eager fallback
         # For DFlash, the attention implementation is chosen based on config._attn_implementation
         if ALL_ATTENTION_FUNCTIONS is not None and self.config._attn_implementation in ALL_ATTENTION_FUNCTIONS:

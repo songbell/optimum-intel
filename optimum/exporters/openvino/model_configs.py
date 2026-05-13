@@ -337,7 +337,7 @@ class Qwen3OpenVINOConfig(TextDecoderWithPositionIdsOnnxConfig):
         if self.dflash:
             # hidden_states shape: [batch_size, ctx_len, hidden_size * 5]
             # Using a separate dimension name for clarity
-            common_inputs["hidden_states"] = {0: "batch_size", 1: "context_length"}
+            common_inputs["hidden_states"] = {0: "batch_size", 1: "context_length", 2: "hidden_size"}
 
             # For DFlash, position_ids must cover both context and query tokens
             # Standard models: position_ids.shape[1] == input_ids.shape[1] (sequence_length)
